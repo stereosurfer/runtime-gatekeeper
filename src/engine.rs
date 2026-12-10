@@ -146,7 +146,7 @@ impl Engine {
             .is_none_or(|o| !matches!(o.child.try_wait(), Ok(None)))
     }
     fn leases(&self, id: &str) -> Vec<Value> {
-        self.state.jobs.values().filter(|j| ["READY","INTERRUPTED"].contains(&j.status.as_str()) && j.request.requires.iter().any(|s| s==id))
+        self.state.jobs.values().filter(|j| j.holds_lease() && j.request.requires.iter().any(|s| s==id))
             .map(|j| json!({"runtime_id":j.runtime_id,"job_id":j.request.job_id,"agent":j.request.agent,"status":j.status})).collect()
     }
     fn processes(&self) -> Vec<Process> {
@@ -442,7 +442,17 @@ impl Engine {
             .state
             .jobs
             .values()
-            .filter(|j| ["READY", "INTERRUPTED"].contains(&j.status.as_str()))
+            .filter(|j| j.holds_lease())
+            .fold(0u64, |n, j| {
+                n.saturating_add(j.request.memory_bytes.unwrap_or(0))
+            });
+        // Only READY leases can release deterministically on their own; INTERRUPTED
+        // leases and unmanaged reclaimable services are not counted as transient.
+        let ready_outstanding = self
+            .state
+            .jobs
+            .values()
+            .filter(|j| j.status == "READY")
             .fold(0u64, |n, j| {
                 n.saturating_add(j.request.memory_bytes.unwrap_or(0))
             });
@@ -481,7 +491,15 @@ impl Engine {
             .iter()
             .filter(|v| v["state"] != "stopped" && !reclaimable.iter().any(|r| r["id"] == v["id"]))
             .collect();
-        json!({"status":g.status,"resource":"memory","units":"bytes","required":g.required,"available":g.available,"shortfall":g.shortfall,"observed_available":admission_available,"sysinfo_available":self.system.available_memory(),"free_memory":self.system.free_memory(),"available_basis":available_basis,"safety_margin":self.config.safety_margin_bytes,"outstanding_estimates":outstanding.saturating_add(service_pending),"reclaimable":reclaimable,"protected":protected})
+        let mut out = json!({"status":g.status,"resource":"memory","units":"bytes","required":g.required,"available":g.available,"shortfall":g.shortfall,"observed_available":admission_available,"sysinfo_available":self.system.available_memory(),"free_memory":self.system.free_memory(),"available_basis":available_basis,"safety_margin":self.config.safety_margin_bytes,"outstanding_estimates":outstanding.saturating_add(service_pending),"reclaimable":reclaimable,"protected":protected});
+        if g.status == "BLOCKED_RESOURCE" {
+            let transient = g.shortfall > 0 && g.shortfall <= ready_outstanding;
+            out["transient"] = json!(transient);
+            if transient {
+                out["retry_after_secs"] = json!(30);
+            }
+        }
+        out
     }
     fn exclusive_conflicts(&self, requested: &[String]) -> Vec<Value> {
         let groups: BTreeSet<_> = requested
@@ -489,7 +507,7 @@ impl Engine {
             .filter_map(|id| self.config.services[id].exclusive_group.as_deref())
             .collect();
         self.state.jobs.values()
-            .filter(|j| ["READY", "INTERRUPTED"].contains(&j.status.as_str()))
+            .filter(|j| j.holds_lease())
             .filter_map(|j| {
                 let shared: Vec<_> = j.request.requires.iter()
                     .filter_map(|id| self.config.services.get(id).and_then(|s| s.exclusive_group.as_deref()))
@@ -513,7 +531,7 @@ impl Engine {
                 j.request == r,
                 "JOB_CONFLICT: job_id already used with different request"
             );
-            if ["READY", "INTERRUPTED"].contains(&j.status.as_str()) {
+            if j.holds_lease() {
                 let runtime_id = j.runtime_id.clone();
                 let status = self.status();
                 let ready = r.requires.iter().all(|id| {
@@ -571,9 +589,13 @@ impl Engine {
         result["unmeasured_job_memory"] = json!(r.memory_bytes.unwrap_or(0) == 0);
         result["expanded_requires"] = json!(r.requires);
         if !conflicts.is_empty() {
-            result = json!({"status":"BLOCKED_RESOURCE","resource":"exclusive_group","protected":conflicts,"expanded_requires":r.requires});
+            let transient = conflicts.iter().all(|c| c["status"] == "READY");
+            result = json!({"status":"BLOCKED_RESOURCE","resource":"exclusive_group","transient":transient,"protected":conflicts,"expanded_requires":r.requires});
+            if transient {
+                result["retry_after_secs"] = json!(30);
+            }
         } else if !unknown_startup.is_empty() {
-            result = json!({"status":"BLOCKED_RESOURCE","resource":"unknown_service_startup_memory","services":unknown_startup,"expanded_requires":r.requires});
+            result = json!({"status":"BLOCKED_RESOURCE","resource":"unknown_service_startup_memory","transient":false,"services":unknown_startup,"expanded_requires":r.requires});
         }
         if !unavailable.is_empty() {
             result = json!({"status":"BLOCKED_SERVICE","unavailable":unavailable,"expanded_requires":r.requires});

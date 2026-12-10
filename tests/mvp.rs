@@ -327,7 +327,22 @@ fn stdio_protocol_and_http_security() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 12);
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    let req_tool = tools
+        .iter()
+        .find(|t| t["name"] == "runtime.request")
+        .unwrap();
+    assert!(
+        req_tool["outputSchema"]["properties"]
+            .get("transient")
+            .is_some()
+    );
+    assert!(
+        req_tool["outputSchema"]["properties"]
+            .get("retry_after_secs")
+            .is_some()
+    );
     let url = format!("http://127.0.0.1:{}/api/status", h.port);
     assert!(matches!(
         ureq::get(&url).call(),
@@ -1021,4 +1036,168 @@ fn direct_rpc_observer_cannot_mutate_and_admin_cleanup_only_stops_eligible_servi
 
     drop(writer);
     assert!(foreign.wait().unwrap().success());
+}
+
+#[test]
+fn exclusive_group_baseline_and_transient_semantics() {
+    let port_a = free_port();
+    let port_b = free_port();
+    let bin = env!("CARGO_BIN_EXE_runtime-gatekeeper");
+    let extra = format!(
+        "  grp_a:\n    mode: managed\n    command: ['{bin}', fixture, '{port_a}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_a}']\n    port: {port_a}\n    memory_bytes: 1048576\n    exclusive_group: shared-grp\n    disposable: true\n    allowed_actions: [start, stop]\n  grp_b:\n    mode: managed\n    command: ['{bin}', fixture, '{port_b}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_b}']\n    port: {port_b}\n    memory_bytes: 1048576\n    exclusive_group: shared-grp\n    disposable: true\n    allowed_actions: [start, stop]\n"
+    );
+    let mut h = Harness::with_extra_services(500, &extra);
+
+    let first = h.call(
+        "runtime.request",
+        json!({"job_id":"grp-1","agent":"test","requires":["grp_a"]}),
+    );
+    assert_eq!(first["status"], "READY");
+
+    let blocked = h.call(
+        "runtime.request",
+        json!({"job_id":"grp-2","agent":"test","requires":["grp_b"]}),
+    );
+    assert_eq!(blocked["status"], "BLOCKED_RESOURCE");
+    assert_eq!(blocked["resource"], "exclusive_group");
+    assert_eq!(blocked["transient"], true);
+    assert_eq!(blocked["retry_after_secs"], 30);
+
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": first["runtime_id"]}),
+    );
+
+    // Verify a single job requiring two services in the same group succeeds, then
+    // hold only grp_a across restart so grp_b hits INTERRUPTED exclusive conflict.
+    let combined = h.call(
+        "runtime.request",
+        json!({"job_id":"grp-both","agent":"test","requires":["grp_a","grp_b"]}),
+    );
+    assert_eq!(combined["status"], "READY");
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": combined["runtime_id"]}),
+    );
+    let hold_a = h.call(
+        "runtime.request",
+        json!({"job_id":"grp-hold-a","agent":"test","requires":["grp_a"]}),
+    );
+    assert_eq!(hold_a["status"], "READY");
+
+    // Restart daemon so grp-hold-a becomes INTERRUPTED; grp_b has no lease of its own,
+    // so requesting grp_b hits the exclusive_group block with transient: false.
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    h.child = Command::new(bin)
+        .arg("serve")
+        .arg(h.dir.path().join("runtime.yaml"))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let token = fs::read_to_string(h.dir.path().join("state/token")).unwrap();
+        if !token.is_empty() && token != h.token {
+            h.token = token;
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon restart timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let after_restart = h.call(
+        "runtime.request",
+        json!({"job_id":"grp-after-restart","agent":"test","requires":["grp_b"]}),
+    );
+    assert_eq!(after_restart["status"], "BLOCKED_RESOURCE");
+    assert_eq!(after_restart["resource"], "exclusive_group");
+    assert_eq!(after_restart["transient"], false);
+    assert!(after_restart.get("retry_after_secs").is_none());
+
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": hold_a["runtime_id"]}),
+    );
+}
+
+#[test]
+fn memory_block_transient_boundary() {
+    let h = Harness::new();
+    let total = h.call("runtime.status", json!({}))["memory"]["total"]
+        .as_u64()
+        .unwrap();
+    let impossible = h.call(
+        "runtime.request",
+        json!({"job_id":"mem-impossible","agent":"test","requires":["demo"],"memory_bytes":total}),
+    );
+    assert_eq!(impossible["status"], "BLOCKED_RESOURCE");
+    assert_eq!(impossible["resource"], "memory");
+    assert_eq!(impossible["transient"], false);
+    assert!(impossible.get("retry_after_secs").is_none());
+
+    let avail = h.call("runtime.status", json!({}))["memory"]["available"]
+        .as_u64()
+        .unwrap();
+    let hold_bytes = (avail / 2).max(64 * 1024 * 1024);
+    let holder = h.call(
+        "runtime.request",
+        json!({"job_id":"mem-holder","agent":"test","requires":["demo"],"memory_bytes":hold_bytes}),
+    );
+    assert_eq!(holder["status"], "READY");
+
+    let wait_bytes = (avail * 4 / 5).max(128 * 1024 * 1024);
+    let waiter = h.call(
+        "runtime.request",
+        json!({"job_id":"mem-waiter","agent":"test","requires":["demo"],"memory_bytes":wait_bytes}),
+    );
+    assert_eq!(waiter["status"], "BLOCKED_RESOURCE");
+    assert_eq!(waiter["resource"], "memory");
+    assert_eq!(waiter["transient"], true);
+    assert_eq!(waiter["retry_after_secs"], 30);
+
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": holder["runtime_id"]}),
+    );
+}
+
+#[test]
+fn fixture_exits_when_parent_dies() {
+    let port = free_port();
+    let bin = env!("CARGO_BIN_EXE_runtime-gatekeeper");
+    let mut sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("'{bin}' fixture {port} & read _"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = sh.stdin.take().unwrap();
+    // Wait until the fixture has actually bound the loopback port while shell is alive.
+    let bind_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < bind_deadline,
+            "fixture failed to bind port"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(stdin);
+    let _ = sh.wait().unwrap();
+
+    let release_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            break;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "orphaned fixture kept port bound after parent exited"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }

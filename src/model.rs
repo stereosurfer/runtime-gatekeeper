@@ -211,12 +211,22 @@ pub struct Request {
     #[serde(default)]
     pub memory_bytes: Option<u64>,
 }
+pub fn holds_lease_status(status: &str) -> bool {
+    matches!(status, "READY" | "INTERRUPTED")
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
     pub runtime_id: String,
     pub request: Request,
     pub status: String,
     pub result: serde_json::Value,
+}
+
+impl Job {
+    pub fn holds_lease(&self) -> bool {
+        holds_lease_status(&self.status)
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
@@ -281,6 +291,14 @@ mod tests {
     fn reject_discovered_control() {
         let c: Config = serde_saphyr::from_str("port: 47831\nstate_dir: .runtime\nsafety_margin_bytes: 0\nservices:\n  external:\n    mode: discovered\n    command: [/bin/sleep, '10']\n").unwrap();
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn holds_lease_status_matches_active_states() {
+        assert!(holds_lease_status("READY"));
+        assert!(holds_lease_status("INTERRUPTED"));
+        for other in ["RELEASED", "BLOCKED_RESOURCE", "BLOCKED_SERVICE", ""] {
+            assert!(!holds_lease_status(other), "{other}");
+        }
     }
 }
 

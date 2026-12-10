@@ -20,8 +20,21 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("help");
     if mode == "fixture" {
+        let orig_ppid = unsafe { libc::getppid() };
+        if orig_ppid == 1 {
+            return Ok(());
+        }
         let port: u16 = args.get(2).context("fixture port required")?.parse()?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let cur = unsafe { libc::getppid() };
+                if cur != orig_ppid || cur == 1 {
+                    std::process::exit(0);
+                }
+            }
+        });
         for mut stream in listener.incoming().flatten() {
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");

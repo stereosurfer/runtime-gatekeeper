@@ -97,10 +97,11 @@ pub fn report(
     let jobs = s["jobs"].as_array().context("missing job ledger")?;
     let mut known = 0u64;
     let mut unknown = Vec::new();
-    for j in jobs
-        .iter()
-        .filter(|j| matches!(j["status"].as_str(), Some("READY" | "INTERRUPTED")))
-    {
+    for j in jobs.iter().filter(|j| {
+        j["status"]
+            .as_str()
+            .is_some_and(crate::model::holds_lease_status)
+    }) {
         if let Some(n) = j["request"]["memory_bytes"].as_u64().filter(|n| *n > 0) {
             known = known.checked_add(n).context("reservation overflow")?;
         } else {

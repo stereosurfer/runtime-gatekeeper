@@ -46,7 +46,7 @@ pub fn rpc(
     let id = id?;
     let result = match method {
         "initialize" => {
-            json!({"protocolVersion":match v["params"]["protocolVersion"].as_str(){Some("2024-11-05")=>"2024-11-05",Some("2025-11-25")=>"2025-11-25",_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"runtime-gatekeeper","version":env!("CARGO_PKG_VERSION")},"instructions":if observer {"Read-only resource observation. Inspect evidence; refer service controls to a separately authorized work order."} else {"Use runtime.request once per job and runtime.release on completion. Report BLOCKED_RESOURCE to the human. Never evict other work."}})
+            json!({"protocolVersion":match v["params"]["protocolVersion"].as_str(){Some("2024-11-05")=>"2024-11-05",Some("2025-11-25")=>"2025-11-25",_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"runtime-gatekeeper","version":env!("CARGO_PKG_VERSION")},"instructions":if observer {"Read-only resource observation. Inspect evidence; refer service controls to a separately authorized work order."} else {"Use runtime.request with a stable job_id and runtime.release on completion. If BLOCKED_RESOURCE has transient:true, retry the exact same job_id and arguments after retry_after_secs (at least 30s; agents should use scheduled waits, not tight loops, up to 30m) instead of interrupting the human. Report BLOCKED_SERVICE or transient:false to the human. Never evict other work."}})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools":tools(observer)}),
@@ -119,6 +119,7 @@ fn output_schema(name: &str) -> Value {
         "runtime.request" => {
             return json!({"type":"object","required":["status"],"properties":{
             "status":{"type":"string"}, "runtime_id":{"type":"string"}, "resource":{"type":"string"},
+            "transient":{"type":"boolean"}, "retry_after_secs":{"type":"integer"},
             "required":{"type":["integer","null"]}, "available":{"type":["integer","null"]}, "shortfall":{"type":["integer","null"]},
             "reclaimable":{"type":"array"}, "protected":{"type":"array"}, "memory_assurance":{"type":"string"}
         },"additionalProperties":true});
