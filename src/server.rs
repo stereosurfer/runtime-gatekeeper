@@ -87,6 +87,45 @@ impl Shared {
         }
     }
 }
+fn project_status(mut s: Value) -> Value {
+    let all_jobs = s["jobs"].as_array().cloned().unwrap_or_default();
+    let total = all_jobs.len();
+    let mut by_status = serde_json::Map::new();
+    let mut released_count: usize = 0;
+    let mut holding_lease_count: usize = 0;
+    let mut blocked_count: usize = 0;
+    let mut active_jobs = Vec::with_capacity(total);
+    for job in all_jobs {
+        let st = job["status"].as_str().unwrap_or("UNKNOWN").to_string();
+        let entry = by_status
+            .entry(st.clone())
+            .or_insert_with(|| Value::from(0u64));
+        *entry = Value::from(entry.as_u64().unwrap_or(0) + 1);
+        if st == "RELEASED" {
+            released_count += 1;
+        } else {
+            if crate::model::holds_lease_status(st.as_str()) {
+                holding_lease_count += 1;
+            } else if st.starts_with("BLOCKED_") {
+                blocked_count += 1;
+            }
+            active_jobs.push(job);
+        }
+    }
+    let non_released = total.saturating_sub(released_count);
+    s["jobs"] = Value::Array(active_jobs);
+    s["jobs_summary"] = json!({
+        "total": total,
+        "active": non_released,
+        "non_released": non_released,
+        "holding_lease": holding_lease_count,
+        "blocked": blocked_count,
+        "released": released_count,
+        "by_status": Value::Object(by_status),
+    });
+    s
+}
+
 fn read_call(
     s: Value,
     name: &str,
@@ -97,7 +136,7 @@ fn read_call(
         return crate::observation::report(&s, args["service_id"].as_str(), reader);
     }
     let mut data = match name {
-        "runtime.status" => s,
+        "runtime.status" => project_status(s),
         "services.list" => json!({"services":s["services"],"snapshot":s["snapshot"]}),
         "jobs.list" => json!({"jobs":s["jobs"],"snapshot":s["snapshot"]}),
         "services.get" | "jobs.get" => {
@@ -278,6 +317,8 @@ fn serve_http(
             respond(req, 401, "text/plain", "Unauthorized".into());
             continue;
         }
+        // Intentionally returns the unprojected raw snapshot for the local dashboard UI;
+        // MCP `runtime.status` projects active `jobs` + `jobs_summary`.
         if req.method().as_str() == "GET" && req.url() == "/api/status" {
             let mut s = shared.lock().unwrap().status();
             s["read_only"] = json!(observer);

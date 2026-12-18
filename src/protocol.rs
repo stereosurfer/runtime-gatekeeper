@@ -25,7 +25,7 @@ fn tools(observer: bool) -> Value {
             "services.start"|"services.stop"|"services.restart"=>(json!({"service_id":{"type":"string"}}),json!(["service_id"]),"Control a registered managed service with an allowed action and no protecting leases."),
             "jobs.get"=>(json!({"job_id":{"type":"string"}}),json!(["job_id"]),"Read one job and its runtime lease."),
             "runtime.cleanup"=>(json!({}),json!([]),"Stop only daemon-owned disposable services with no leases and allowed stop action."),
-            "runtime.status"=>(json!({}),json!([]),"Read host and Gatekeeper registry status. The jobs array counts registered work orders only. Native queue and graphics memory are unavailable here. For an individual service use runtime.observe with service_id if listed."),
+            "runtime.status"=>(json!({}),json!([]),"Read host and Gatekeeper registry status. The jobs array contains non-RELEASED work orders only, while jobs_summary reports total, non_released, holding_lease (READY/INTERRUPTED), blocked, and released counts. Native queue and graphics memory are unavailable here. For an individual service use runtime.observe with service_id if listed."),
             "jobs.list"=>(json!({}),json!([]),"List work orders registered with Gatekeeper. An empty jobs array says nothing about the native engine queue. Read runtime.observe with service_id for native activity."),
             "services.list"=>(json!({}),json!([]),"List registered services, leases and process ownership. Read runtime.observe with service_id for a native queue sample."),
             _=>unreachable!("tool catalog is exhaustive")
@@ -109,7 +109,28 @@ fn output_schema(name: &str) -> Value {
             json!({"version":{"const":1},"observation_only":{"const":true},"snapshot":{"type":"object"},"system":{"type":"object"},"process_accounting":{"type":"object"},"reservations":{"type":"object"},"services":{"type":"array"}})
         }
         "runtime.status" => {
-            json!({"resources":{"type":"object","required":["system","process_accounting"]},"snapshot":{"type":"object","required":["id","sampled_at","age_ms","stale"]},"memory":{"type":"object"},"services":{"type":"array"},"jobs":{"type":"array"},"unknown":{"type":"array"}})
+            json!({
+                "resources":{"type":"object","required":["system","process_accounting"]},
+                "snapshot":{"type":"object","required":["id","sampled_at","age_ms","stale"]},
+                "memory":{"type":"object"},
+                "services":{"type":"array"},
+                "jobs":{"type":"array"},
+                "jobs_summary":{
+                    "type":"object",
+                    "required":["total","active","non_released","holding_lease","blocked","released","by_status"],
+                    "properties":{
+                        "total":{"type":"integer"},
+                        "active":{"type":"integer"},
+                        "non_released":{"type":"integer"},
+                        "holding_lease":{"type":"integer"},
+                        "blocked":{"type":"integer"},
+                        "released":{"type":"integer"},
+                        "by_status":{"type":"object"}
+                    },
+                    "additionalProperties":true
+                },
+                "unknown":{"type":"array"}
+            })
         }
         "services.list" => json!({"services":{"type":"array"}}),
         "jobs.list" => json!({"jobs":{"type":"array"}}),

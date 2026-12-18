@@ -1201,3 +1201,100 @@ fn fixture_exits_when_parent_dies() {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn runtime_status_projects_non_released_jobs_and_preserves_jobs_list() {
+    let h = Harness::new();
+    let req = h.call(
+        "runtime.request",
+        json!({"job_id":"proj-rel-1","agent":"test","requires":["demo"]}),
+    );
+    assert_eq!(req["status"], "READY");
+    let rid = req["runtime_id"].as_str().unwrap().to_string();
+    let rel = h.call("runtime.release", json!({"runtime_id": rid}));
+    assert_eq!(rel["status"], "RELEASED");
+
+    let active = h.call(
+        "runtime.request",
+        json!({"job_id":"proj-act-1","agent":"test","requires":["demo"]}),
+    );
+    assert_eq!(active["status"], "READY");
+
+    let blocked = h.call(
+        "runtime.request",
+        json!({"job_id":"proj-blk-1","agent":"test","requires":["demo"],"memory_bytes":u64::MAX - 1048576}),
+    );
+    assert_eq!(blocked["status"], "BLOCKED_RESOURCE");
+
+    let st = h.call("runtime.status", json!({}));
+    let st_jobs = st["jobs"].as_array().unwrap();
+    assert!(
+        st_jobs
+            .iter()
+            .all(|j| j["status"].as_str() != Some("RELEASED")),
+        "runtime.status.jobs must omit RELEASED jobs"
+    );
+    assert!(
+        st_jobs
+            .iter()
+            .any(|j| j["request"]["job_id"] == "proj-act-1"),
+        "runtime.status.jobs must keep active READY jobs"
+    );
+    assert!(
+        st_jobs
+            .iter()
+            .any(|j| j["request"]["job_id"] == "proj-blk-1" && j["status"] == "BLOCKED_RESOURCE"),
+        "runtime.status.jobs must keep BLOCKED_RESOURCE jobs"
+    );
+    assert!(st["jobs_summary"]["released"].as_u64().unwrap() >= 1);
+    assert!(st["jobs_summary"]["active"].as_u64().unwrap() >= 2);
+    assert!(st["jobs_summary"]["non_released"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        st_jobs.len() as u64,
+        st["jobs_summary"]["non_released"].as_u64().unwrap()
+    );
+    assert!(st["jobs_summary"]["holding_lease"].as_u64().unwrap() >= 1);
+    assert!(st["jobs_summary"]["blocked"].as_u64().unwrap() >= 1);
+    assert!(
+        st["jobs_summary"]["holding_lease"].as_u64().unwrap()
+            + st["jobs_summary"]["blocked"].as_u64().unwrap()
+            <= st["jobs_summary"]["non_released"].as_u64().unwrap()
+    );
+    assert_eq!(
+        st["jobs_summary"]["total"].as_u64().unwrap(),
+        st["jobs_summary"]["non_released"].as_u64().unwrap()
+            + st["jobs_summary"]["released"].as_u64().unwrap()
+    );
+    let by_status = st["jobs_summary"]["by_status"].as_object().unwrap();
+    assert!(
+        by_status
+            .get("BLOCKED_RESOURCE")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(by_status.get("READY").and_then(|v| v.as_u64()).unwrap_or(0) >= 1);
+    assert!(
+        by_status
+            .get("RELEASED")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1
+    );
+    let by_status_sum: u64 = by_status.values().map(|v| v.as_u64().unwrap()).sum();
+    assert_eq!(by_status_sum, st["jobs_summary"]["total"].as_u64().unwrap());
+
+    let jl = h.call("jobs.list", json!({}));
+    let jl_jobs = jl["jobs"].as_array().unwrap();
+    assert!(
+        jl_jobs
+            .iter()
+            .any(|j| j["request"]["job_id"] == "proj-rel-1" && j["status"] == "RELEASED"),
+        "jobs.list must retain RELEASED jobs"
+    );
+
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": active["runtime_id"]}),
+    );
+}
