@@ -87,14 +87,13 @@ impl Shared {
         }
     }
 }
-fn project_status(mut s: Value) -> Value {
-    let all_jobs = s["jobs"].as_array().cloned().unwrap_or_default();
+fn summarize_jobs(all_jobs: &[Value]) -> (Vec<Value>, Value) {
     let total = all_jobs.len();
     let mut by_status = serde_json::Map::new();
     let mut released_count: usize = 0;
     let mut holding_lease_count: usize = 0;
     let mut blocked_count: usize = 0;
-    let mut active_jobs = Vec::with_capacity(total);
+    let mut non_released = Vec::new();
     for job in all_jobs {
         let st = job["status"].as_str().unwrap_or("UNKNOWN").to_string();
         let entry = by_status
@@ -109,21 +108,61 @@ fn project_status(mut s: Value) -> Value {
             } else if st.starts_with("BLOCKED_") {
                 blocked_count += 1;
             }
-            active_jobs.push(job);
+            non_released.push(job.clone());
         }
     }
-    let non_released = total.saturating_sub(released_count);
-    s["jobs"] = Value::Array(active_jobs);
-    s["jobs_summary"] = json!({
+    let non_released_count = total.saturating_sub(released_count);
+    let summary = json!({
         "total": total,
-        "active": non_released,
-        "non_released": non_released,
+        "active": non_released_count,
+        "non_released": non_released_count,
         "holding_lease": holding_lease_count,
         "blocked": blocked_count,
         "released": released_count,
         "by_status": Value::Object(by_status),
     });
+    (non_released, summary)
+}
+fn project_status(mut s: Value) -> Value {
+    let all_jobs = s["jobs"].as_array().cloned().unwrap_or_default();
+    let (active_jobs, summary) = summarize_jobs(&all_jobs);
+    s["jobs"] = Value::Array(active_jobs);
+    s["jobs_summary"] = summary;
     s
+}
+fn project_jobs(s: Value, args: &Value) -> Value {
+    let all_jobs = s["jobs"].as_array().cloned().unwrap_or_default();
+    let (non_released, summary) = summarize_jobs(&all_jobs);
+    let status_filter = args["status"].as_str();
+    let include_released =
+        args["include_released"].as_bool().unwrap_or(false) || status_filter == Some("RELEASED");
+    let source = if include_released {
+        all_jobs
+    } else {
+        non_released
+    };
+    let mut filtered: Vec<Value> = match status_filter {
+        Some(want) => source
+            .into_iter()
+            .filter(|j| j["status"].as_str() == Some(want))
+            .collect(),
+        None => source,
+    };
+    let truncated = match args["limit"].as_u64() {
+        Some(lim) if (filtered.len() as u64) > lim => {
+            filtered.truncate(lim as usize);
+            true
+        }
+        _ => false,
+    };
+    let returned = filtered.len();
+    json!({
+        "jobs": filtered,
+        "jobs_summary": summary,
+        "returned": returned,
+        "truncated": truncated,
+        "snapshot": s["snapshot"],
+    })
 }
 
 fn read_call(
@@ -138,7 +177,7 @@ fn read_call(
     let mut data = match name {
         "runtime.status" => project_status(s),
         "services.list" => json!({"services":s["services"],"snapshot":s["snapshot"]}),
-        "jobs.list" => json!({"jobs":s["jobs"],"snapshot":s["snapshot"]}),
+        "jobs.list" => project_jobs(s, &args),
         "services.get" | "jobs.get" => {
             let (list, key, wanted) = if name == "services.get" {
                 ("services", "id", &args["service_id"])
