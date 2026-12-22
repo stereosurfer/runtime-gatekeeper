@@ -1284,14 +1284,81 @@ fn runtime_status_projects_non_released_jobs_and_preserves_jobs_list() {
     let by_status_sum: u64 = by_status.values().map(|v| v.as_u64().unwrap()).sum();
     assert_eq!(by_status_sum, st["jobs_summary"]["total"].as_u64().unwrap());
 
-    let jl = h.call("jobs.list", json!({}));
-    let jl_jobs = jl["jobs"].as_array().unwrap();
+    // Default jobs.list({}) omits RELEASED and matches runtime.status jobs_summary.
+    let jl_default = h.call("jobs.list", json!({}));
+    let jl_default_jobs = jl_default["jobs"].as_array().unwrap();
     assert!(
-        jl_jobs
+        jl_default_jobs
+            .iter()
+            .all(|j| j["status"].as_str() != Some("RELEASED")),
+        "jobs.list default must omit RELEASED jobs"
+    );
+    assert_eq!(jl_default["jobs_summary"], st["jobs_summary"]);
+    assert_eq!(jl_default["returned"].as_u64().unwrap(), jl_default_jobs.len() as u64);
+    assert_eq!(jl_default["truncated"], false);
+
+    // include_released=true restores historical RELEASED rows.
+    let jl_all = h.call("jobs.list", json!({"include_released": true}));
+    let jl_all_jobs = jl_all["jobs"].as_array().unwrap();
+    assert!(
+        jl_all_jobs
             .iter()
             .any(|j| j["request"]["job_id"] == "proj-rel-1" && j["status"] == "RELEASED"),
-        "jobs.list must retain RELEASED jobs"
+        "jobs.list include_released=true must retain RELEASED jobs"
     );
+    assert_eq!(
+        jl_all_jobs.len() as u64,
+        st["jobs_summary"]["total"].as_u64().unwrap()
+    );
+
+    // status filters work for active and RELEASED statuses (auto-including released for RELEASED).
+    let jl_ready = h.call("jobs.list", json!({"status": "READY"}));
+    assert!(
+        jl_ready["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["status"] == "READY")
+    );
+    assert!(
+        jl_ready["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["request"]["job_id"] == "proj-act-1")
+    );
+    let jl_rel = h.call("jobs.list", json!({"status": "RELEASED"}));
+    assert!(
+        jl_rel["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["status"] == "RELEASED")
+    );
+    assert!(
+        jl_rel["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["request"]["job_id"] == "proj-rel-1")
+    );
+
+    // limit truncates returned rows while preserving full jobs_summary counts.
+    let jl_lim = h.call("jobs.list", json!({"include_released": true, "limit": 1}));
+    assert_eq!(jl_lim["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(jl_lim["returned"], 1);
+    assert_eq!(jl_lim["truncated"], true);
+    assert_eq!(jl_lim["jobs_summary"], st["jobs_summary"]);
+
+    // Invalid arguments are rejected cleanly with -32602.
+    for bad in [
+        json!({"limit": 0}),
+        json!({"include_released": "true"}),
+        json!({"unknown_key": 1}),
+    ] {
+        let reply = h.rpc_as(&h.token, "jobs.list", bad.clone());
+        assert_eq!(reply["error"]["code"], -32602, "{bad}");
+    }
 
     h.call(
         "runtime.release",

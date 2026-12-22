@@ -26,7 +26,11 @@ fn tools(observer: bool) -> Value {
             "jobs.get"=>(json!({"job_id":{"type":"string"}}),json!(["job_id"]),"Read one job and its runtime lease."),
             "runtime.cleanup"=>(json!({}),json!([]),"Stop only daemon-owned disposable services with no leases and allowed stop action."),
             "runtime.status"=>(json!({}),json!([]),"Read host and Gatekeeper registry status. The jobs array contains non-RELEASED work orders only, while jobs_summary reports total, non_released, holding_lease (READY/INTERRUPTED), blocked, and released counts. Native queue and graphics memory are unavailable here. For an individual service use runtime.observe with service_id if listed."),
-            "jobs.list"=>(json!({}),json!([]),"List work orders registered with Gatekeeper. An empty jobs array says nothing about the native engine queue. Read runtime.observe with service_id for native activity."),
+            "jobs.list"=>(json!({
+                "include_released":{"type":"boolean","description":"Include historical RELEASED work orders. Defaults to false (non-RELEASED only)."},
+                "status":{"type":"string","minLength":1,"maxLength":64,"description":"Filter work orders to an exact status (e.g. READY, BLOCKED_RESOURCE, RELEASED)."},
+                "limit":{"type":"integer","minimum":1,"maximum":5000,"description":"Maximum number of matching work orders to return in jobs."}
+            }),json!([]),"List work orders registered with Gatekeeper. Defaults to non-RELEASED work orders plus jobs_summary; pass include_released=true, status, or limit for historical or filtered rows. An empty jobs array says nothing about the native engine queue. Read runtime.observe with service_id for native activity."),
             "services.list"=>(json!({}),json!([]),"List registered services, leases and process ownership. Read runtime.observe with service_id for a native queue sample."),
             _=>unreachable!("tool catalog is exhaustive")
         };
@@ -103,6 +107,22 @@ pub fn read_only(name: &str) -> bool {
             | "jobs.get"
     )
 }
+fn jobs_summary_schema() -> Value {
+    json!({
+        "type":"object",
+        "required":["total","active","non_released","holding_lease","blocked","released","by_status"],
+        "properties":{
+            "total":{"type":"integer"},
+            "active":{"type":"integer"},
+            "non_released":{"type":"integer"},
+            "holding_lease":{"type":"integer"},
+            "blocked":{"type":"integer"},
+            "released":{"type":"integer"},
+            "by_status":{"type":"object"}
+        },
+        "additionalProperties":true
+    })
+}
 fn output_schema(name: &str) -> Value {
     let properties = match name {
         "runtime.observe" => {
@@ -115,25 +135,17 @@ fn output_schema(name: &str) -> Value {
                 "memory":{"type":"object"},
                 "services":{"type":"array"},
                 "jobs":{"type":"array"},
-                "jobs_summary":{
-                    "type":"object",
-                    "required":["total","active","non_released","holding_lease","blocked","released","by_status"],
-                    "properties":{
-                        "total":{"type":"integer"},
-                        "active":{"type":"integer"},
-                        "non_released":{"type":"integer"},
-                        "holding_lease":{"type":"integer"},
-                        "blocked":{"type":"integer"},
-                        "released":{"type":"integer"},
-                        "by_status":{"type":"object"}
-                    },
-                    "additionalProperties":true
-                },
+                "jobs_summary":jobs_summary_schema(),
                 "unknown":{"type":"array"}
             })
         }
         "services.list" => json!({"services":{"type":"array"}}),
-        "jobs.list" => json!({"jobs":{"type":"array"}}),
+        "jobs.list" => json!({
+            "jobs":{"type":"array"},
+            "jobs_summary":jobs_summary_schema(),
+            "returned":{"type":"integer"},
+            "truncated":{"type":"boolean"}
+        }),
         "services.get" => json!({"id":{"type":"string"},"state":{"type":"string"}}),
         "jobs.get" => json!({"runtime_id":{"type":"string"},"status":{"type":"string"}}),
         "runtime.cleanup" => json!({"results":{"type":"array"}}),
@@ -158,7 +170,11 @@ fn valid_value(value: &Value, schema: &Value) -> bool {
             schema["minLength"].as_u64().is_none_or(|min| len >= min)
                 && schema["maxLength"].as_u64().is_none_or(|max| len <= max)
         }),
-        Some("integer") => value.as_u64().is_some(),
+        Some("boolean") => value.is_boolean(),
+        Some("integer") => value.as_u64().is_some_and(|n| {
+            schema["minimum"].as_u64().is_none_or(|min| n >= min)
+                && schema["maximum"].as_u64().is_none_or(|max| n <= max)
+        }),
         Some("array") => value.as_array().is_some_and(|a| {
             schema["minItems"]
                 .as_u64()
