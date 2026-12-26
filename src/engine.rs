@@ -549,6 +549,7 @@ impl Engine {
         }
         self.refresh();
         let views = self.views(&self.processes());
+        let allow_start = r.allow_start.unwrap_or(true);
         let mut required = r.memory_bytes.unwrap_or(0);
         let mut unavailable = Vec::new();
         let mut unknown_startup = Vec::new();
@@ -556,7 +557,8 @@ impl Engine {
             let s = &self.config.services[id];
             let v = views.iter().find(|v| v["id"] == *id).unwrap();
             if v["state"] != "running" {
-                if v["state"] == "stopped"
+                if allow_start
+                    && v["state"] == "stopped"
                     && s.mode == Mode::Managed
                     && s.allowed_actions.contains("start")
                     && self.leases(id).is_empty()
@@ -895,5 +897,49 @@ mod tests {
                 "round {round}: refresh left PID {pid} as a zombie"
             );
         }
+    }
+
+    #[test]
+    fn request_allow_start_false_blocks_stopped_service_but_allows_running_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = engine(
+            dir.path(),
+            "  svc:\n    mode: managed\n    command: [/bin/sleep, '60']\n    memory_bytes: 1048576\n    allowed_actions: [start, stop]\n",
+        );
+
+        let blocked = e
+            .call(
+                "runtime.request",
+                json!({"job_id":"no-cold-1","agent":"studio","requires":["svc"],"allow_start":false}),
+            )
+            .unwrap();
+        assert_eq!(blocked["status"], "BLOCKED_SERVICE");
+        assert_eq!(blocked["unavailable"], json!(["svc"]));
+        assert!(!e.owned.contains_key("svc"));
+
+        // Default (omitted allow_start) still auto-starts the managed service
+        let started = e
+            .call(
+                "runtime.request",
+                json!({"job_id":"cold-ok","agent":"founder","requires":["svc"]}),
+            )
+            .unwrap();
+        assert_eq!(started["status"], "READY");
+        assert!(e.owned.contains_key("svc"));
+
+        // With service already running, allow_start: false succeeds
+        let warm = e
+            .call(
+                "runtime.request",
+                json!({"job_id":"warm-ok","agent":"studio","requires":["svc"],"allow_start":false}),
+            )
+            .unwrap();
+        assert_eq!(warm["status"], "READY");
+
+        e.call("runtime.release", json!({"runtime_id": started["runtime_id"]}))
+            .unwrap();
+        e.call("runtime.release", json!({"runtime_id": warm["runtime_id"]}))
+            .unwrap();
+        e.stop_owned("svc").unwrap();
     }
 }

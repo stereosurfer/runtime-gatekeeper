@@ -210,6 +210,9 @@ pub struct Request {
     /// Additional job memory, beyond the incremental service startup estimates.
     #[serde(default)]
     pub memory_bytes: Option<u64>,
+    /// Whether stopped managed services may be auto-started (default true for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_start: Option<bool>,
 }
 pub fn holds_lease_status(status: &str) -> bool {
     matches!(status, "READY" | "INTERRUPTED")
