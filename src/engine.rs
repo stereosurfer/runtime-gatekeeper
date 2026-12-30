@@ -15,10 +15,22 @@ use std::{
         fs::{OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{Pid, System};
+
+fn executable_matches(
+    configured: &Path,
+    configured_canon: Option<&Path>,
+    actual: Option<&Path>,
+) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    actual == configured || configured_canon == Some(actual)
+}
 
 /// An unreaped child keeps its PID, so waitpid alone decides when it is gone.
 /// Dropping a `Child` does not reap it; drop only after `try_wait` collects it.
@@ -171,6 +183,18 @@ impl Engine {
                 }
             })
             .collect();
+        // Canonicalize operator-configured match_executable paths once per refresh
+        // (never canonicalize arbitrary host process executables).
+        let matchers: Vec<(&str, &Service, Option<PathBuf>)> = self
+            .config
+            .services
+            .iter()
+            .filter_map(|(id, s)| {
+                let p = s.match_executable.as_ref()?;
+                let canon = fs::canonicalize(p).ok();
+                Some((id.as_str(), s, canon))
+            })
+            .collect();
         for row in &mut rows {
             let managed = self
                 .owned
@@ -185,19 +209,17 @@ impl Engine {
                 row.class = "managed".into();
                 continue;
             }
-            let matches: Vec<_> = self
-                .config
-                .services
+            let matches: Vec<_> = matchers
                 .iter()
-                .filter(|(_, s)| {
-                    s.match_executable
-                        .as_ref()
-                        .is_some_and(|p| Some(p) == row.executable.as_ref())
-                        && s.match_args.iter().all(|arg| row.args.contains(arg))
+                .filter(|(_, s, canon)| {
+                    s.match_args.iter().all(|arg| row.args.contains(arg))
+                        && s.match_executable.as_ref().is_some_and(|p| {
+                            executable_matches(p, canon.as_deref(), row.executable.as_deref())
+                        })
                 })
                 .collect();
             if matches.len() == 1 {
-                row.service = Some(matches[0].0.clone());
+                row.service = Some(matches[0].0.to_owned());
                 row.class = "discovered".into();
             }
         }
@@ -941,5 +963,66 @@ mod tests {
         e.call("runtime.release", json!({"runtime_id": warm["runtime_id"]}))
             .unwrap();
         e.stop_owned("svc").unwrap();
+    }
+
+    #[test]
+    fn executable_matches_resolves_configured_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let exe_canon = fs::canonicalize(&exe).unwrap();
+        let link = dir.path().join("exe-link");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let sub = dir.path().join("nested");
+        fs::create_dir(&sub).unwrap();
+        let rel_link = sub.join("rel-link");
+        std::os::unix::fs::symlink(Path::new("../exe-link"), &rel_link).unwrap();
+        let dangling = dir.path().join("dangling-link");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+        let other = dir.path().join("other-exe");
+        fs::write(&other, b"").unwrap();
+
+        let link_canon = fs::canonicalize(&link).ok();
+        let rel_canon = fs::canonicalize(&rel_link).ok();
+        let dangling_canon = fs::canonicalize(&dangling).ok();
+
+        assert!(executable_matches(&exe, Some(&exe_canon), Some(&exe)));
+        assert!(executable_matches(&link, link_canon.as_deref(), Some(&exe_canon)));
+        assert!(executable_matches(&rel_link, rel_canon.as_deref(), Some(&exe_canon)));
+        assert!(!executable_matches(&dangling, dangling_canon.as_deref(), Some(&exe_canon)));
+        assert!(!executable_matches(&other, None, Some(&exe_canon)));
+        assert!(!executable_matches(&link, link_canon.as_deref(), None));
+    }
+
+    #[test]
+    fn discovered_service_matches_process_via_symlink_match_executable() {
+        struct KillGuard(Child);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("sleep-link");
+        std::os::unix::fs::symlink("/bin/sleep", &link).unwrap();
+        let marker = format!("29.{:04}", std::process::id() % 10000);
+        let _child = KillGuard(Command::new("/bin/sleep").arg(&marker).spawn().unwrap());
+
+        let yaml = format!(
+            "  sym-svc:\n    mode: discovered\n    match_executable: '{}'\n    match_args: ['{}']\n",
+            link.display(),
+            marker
+        );
+        let mut e = engine(dir.path(), &yaml);
+        let status = e.status();
+        let svc = status["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "sym-svc")
+            .unwrap();
+        assert_eq!(svc["state"], "running");
+        assert_eq!(svc["class"], "discovered");
     }
 }
