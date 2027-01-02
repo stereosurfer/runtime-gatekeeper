@@ -5,13 +5,35 @@ use std::{
     path::PathBuf,
 };
 
+fn default_true() -> bool {
+    true
+}
+fn valid_group_name(group: &str) -> bool {
+    !group.is_empty()
+        && group
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub port: u16,
     pub state_dir: PathBuf,
     pub safety_margin_bytes: u64,
+    #[serde(default = "default_true")]
+    pub block_on_memory_pressure: bool,
+    #[serde(default)]
+    pub group_isolation_rules: Vec<GroupIsolationRule>,
     pub services: BTreeMap<String, Service>,
+}
+/// Threshold-based symmetric isolation between distinct exclusive groups.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupIsolationRule {
+    pub when_group: String,
+    pub min_memory_bytes: u64,
+    pub blocks_groups: Vec<String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,18 +169,50 @@ impl Config {
                 );
             }
             if let Some(group) = &s.exclusive_group {
-                ensure!(
-                    !group.is_empty()
-                        && group
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
-                    "invalid exclusive_group for {id}"
-                );
+                ensure!(valid_group_name(group), "invalid exclusive_group for {id}");
             }
             for dependency in &s.requires {
                 ensure!(
                     dependency != id && self.services.contains_key(dependency),
                     "invalid dependency {dependency} for {id}"
+                );
+            }
+        }
+        let defined_groups: BTreeSet<&str> = self
+            .services
+            .values()
+            .filter_map(|s| s.exclusive_group.as_deref())
+            .collect();
+        for rule in &self.group_isolation_rules {
+            ensure!(
+                valid_group_name(&rule.when_group)
+                    && defined_groups.contains(rule.when_group.as_str()),
+                "invalid or undefined when_group in group_isolation_rules: {}",
+                rule.when_group
+            );
+            ensure!(
+                rule.min_memory_bytes > 0,
+                "min_memory_bytes must be greater than zero for group {}",
+                rule.when_group
+            );
+            ensure!(
+                !rule.blocks_groups.is_empty(),
+                "blocks_groups cannot be empty for group {}",
+                rule.when_group
+            );
+            let mut seen = BTreeSet::new();
+            for target in &rule.blocks_groups {
+                ensure!(
+                    valid_group_name(target)
+                        && target != &rule.when_group
+                        && defined_groups.contains(target.as_str()),
+                    "invalid, self-referential, or undefined target group {target} in group_isolation_rules for {}",
+                    rule.when_group
+                );
+                ensure!(
+                    seen.insert(target.as_str()),
+                    "duplicate target group {target} in group_isolation_rules for {}",
+                    rule.when_group
                 );
             }
         }
@@ -302,6 +356,47 @@ mod tests {
         for other in ["RELEASED", "BLOCKED_RESOURCE", "BLOCKED_SERVICE", ""] {
             assert!(!holds_lease_status(other), "{other}");
         }
+    }
+    #[test]
+    fn memory_pressure_flag_and_group_isolation_rules_validation() {
+        let base = "port: 47831\nstate_dir: .runtime\nsafety_margin_bytes: 0\nservices:\n  heavy:\n    mode: managed\n    command: ['@self', fixture, '47991']\n    exclusive_group: grp-heavy\n  light:\n    mode: managed\n    command: ['@self', fixture, '47992']\n    exclusive_group: grp-light\n";
+        let defaulted: Config = serde_saphyr::from_str(base).unwrap();
+        defaulted.validate().unwrap();
+        assert!(defaulted.block_on_memory_pressure);
+        assert!(defaulted.group_isolation_rules.is_empty());
+
+        let valid_yaml = format!(
+            "{base}block_on_memory_pressure: false\ngroup_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n"
+        );
+        let valid: Config = serde_saphyr::from_str(&valid_yaml).unwrap();
+        valid.validate().unwrap();
+        assert!(!valid.block_on_memory_pressure);
+        assert_eq!(valid.group_isolation_rules.len(), 1);
+
+        let invalid_cases = [
+            // min_memory_bytes == 0
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 0\n    blocks_groups: [grp-light]\n",
+            // empty blocks_groups
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: []\n",
+            // self-blocking
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-heavy]\n",
+            // undefined when_group
+            "group_isolation_rules:\n  - when_group: missing\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n",
+            // undefined target group
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [missing]\n",
+            // duplicate target group
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light, grp-light]\n",
+            // invalid group name chars
+            "group_isolation_rules:\n  - when_group: 'bad/group'\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n",
+        ];
+        for case in invalid_cases {
+            let cfg: Config = serde_saphyr::from_str(&format!("{base}{case}")).unwrap();
+            assert!(cfg.validate().is_err(), "expected invalid: {case}");
+        }
+        let unknown_field = format!(
+            "{base}group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n    extra: true\n"
+        );
+        assert!(serde_saphyr::from_str::<Config>(&unknown_field).is_err());
     }
 }
 
