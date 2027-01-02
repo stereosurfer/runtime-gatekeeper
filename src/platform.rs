@@ -202,9 +202,56 @@ fn macos_phys_footprint(pid: u32) -> Option<u64> {
     Some(footprint)
 }
 
+fn pressure_label(raw: u32) -> Option<&'static str> {
+    match raw {
+        1 => Some("normal"),
+        2 => Some("warning"),
+        4 => Some("critical"),
+        _ => None,
+    }
+}
+
+/// Reads the live OS VM pressure level on macOS. Returns `None` on other platforms
+/// or when the sysctl value is unavailable or unrecognized.
+pub fn system_pressure() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut raw = 0u32;
+        let mut len = std::mem::size_of_val(&raw);
+        // Fixed-size output; null newp requests a read only.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&mut raw as *mut u32).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of_val(&raw) {
+            return pressure_label(raw);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::process_memory_basis;
+    use super::{pressure_label, process_memory_basis};
+
+    #[test]
+    fn pressure_unknown_codes_are_not_normal() {
+        assert_eq!(
+            [1, 2, 4, 0, 8].map(pressure_label),
+            [
+                Some("normal"),
+                Some("warning"),
+                Some("critical"),
+                None,
+                None
+            ]
+        );
+    }
 
     #[test]
     fn reports_a_non_empty_memory_basis() {

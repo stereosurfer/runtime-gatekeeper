@@ -8,6 +8,15 @@
 2. 使用現有程序的實際執行檔與專屬參數填入 `match_executable`、`match_args`。`discovered` 保持唯讀，不填啟停命令。
 3. 確認可在 loopback 上取得 HTTP 2xx 的健康路徑，再填入 `http_health_path`。若路徑只證明 Web 介面存在，專項技能仍須核對模型與工作流。
 4. 重型互斥服務填入相同 `exclusive_group`。服務固有相依填入 `requires`，例如 Director 引擎需要其 UI。不要用相同組別代表未知記憶體峰值已量得。
+5. 若需避免不同 `exclusive_group` 在高記憶體佔用時爭搶統一記憶體，可於頂層加入 `group_isolation_rules`（`when_group` 與 `blocks_groups` 須為已定義之 `exclusive_group`，且跨規則重複 `(when_group, target)` 配對會被 `validate()` 拒收；僅作用於 `runtime.request` 租約，不計入閒置無租約服務、亦不阻擋管理員手動 `services.start`；單一工作同時需要兩組不會自鎖），並保持頂層 `block_on_memory_pressure: true`（預設開啟；僅在 macOS 讀取 `kern.memorystatus_vm_pressure_level`，其他平台回傳未知而不阻擋）。門檻估算式為 `max(obs_sum, est_sum + declared_bytes)`，避免工作記憶體進駐 RSS 後重複計量。降版注意：舊版執行檔含 `deny_unknown_fields`，會拒收含 `block_on_memory_pressure` 或 `group_isolation_rules` 的 `runtime.yaml`。
+
+```yaml
+block_on_memory_pressure: true
+group_isolation_rules:
+  - when_group: heavy-pool
+    min_memory_bytes: 34359738368
+    blocks_groups: [light-pool]
+```
 
 ## 埠衝突與尚未登錄的服務
 
@@ -34,6 +43,8 @@ Gatekeeper 只管理 `runtime.yaml` 已定義的 service ID。外部安裝程式
 
 - `READY` 加上 `memory_assurance: unknown`：服務就緒及同組租約條件成立；額外工作記憶體未量測，不能宣稱容量充足。
 - `BLOCKED_RESOURCE`、`resource: exclusive_group`：同組工作已有 `READY` 或 `INTERRUPTED` 租約；回覆包含受保護工作。
+- `BLOCKED_RESOURCE`、`resource: group_isolation`：跨組重載隔離規則生效（`effective_memory_bytes >= min_memory_bytes`，計算式 `max(obs_sum, est_sum + declared_bytes)`）；對稱雙向阻擋（`active_heavy_blocks_request` 或 `request_heavy_blocked_by_active`），硬性記憶體不足（`resource: memory, transient: false`）仍優先回傳原判定；受保護工作皆為 `READY` 時附 `transient: true` 與 `retry_after_secs: 30`，含 `INTERRUPTED` 時為 `transient: false`。
+- `BLOCKED_RESOURCE`、`resource: memory_pressure`：系統記憶體壓力達 `warning`／`critical`（僅 macOS，且 `block_on_memory_pressure` 為 `true`），附 `transient: true` 與 `retry_after_secs: 30`；`required == 0` 之已運行服務申請亦會暫緩以防未量測工作在壓力下擴張記憶體，惟 `services.restart` 跳過此壓力檢查以利回收洩漏服務；硬性記憶體不足（`resource: memory`）仍優先回傳原判定，不會被誤標為暫時性阻擋。
 - `BLOCKED_RESOURCE`、`resource: unknown_service_startup_memory`：未量測的 managed 服務不自動啟動。
 - `BLOCKED_SERVICE`：所需服務沒有通過身分與健康檢查；`expanded_requires` 列出服務相依展開結果。
 

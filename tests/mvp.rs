@@ -37,7 +37,7 @@ impl Harness {
         let slow_port = free_port();
         // The short-lived test commands have explicit startup reservations so
         // their rollback paths are not masked by the unknown-memory gate.
-        fs::write(dir.path().join("runtime.yaml"),format!("port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nservices:\n  demo:\n    mode: managed\n    command: ['@self', fixture, '{service_port}']\n    port: {service_port}\n    memory_bytes: 1048576\n    disposable: true\n    allowed_actions: [start, stop, restart]\n  external:\n    mode: discovered\n    port: {external_port}\n  slow:\n    mode: managed\n    command: [/bin/sleep, '30']\n    port: {slow_port}\n    memory_bytes: 16777216\n    startup_timeout_ms: {timeout_ms}\n    allowed_actions: [start, stop]\n  fail:\n    mode: managed\n    command: [/usr/bin/false]\n    memory_bytes: 16777216\n    allowed_actions: [start, stop]\n")).unwrap();
+        fs::write(dir.path().join("runtime.yaml"),format!("port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nblock_on_memory_pressure: false\nservices:\n  demo:\n    mode: managed\n    command: ['@self', fixture, '{service_port}']\n    port: {service_port}\n    memory_bytes: 1048576\n    disposable: true\n    allowed_actions: [start, stop, restart]\n  external:\n    mode: discovered\n    port: {external_port}\n  slow:\n    mode: managed\n    command: [/bin/sleep, '30']\n    port: {slow_port}\n    memory_bytes: 16777216\n    startup_timeout_ms: {timeout_ms}\n    allowed_actions: [start, stop]\n  fail:\n    mode: managed\n    command: [/usr/bin/false]\n    memory_bytes: 16777216\n    allowed_actions: [start, stop]\n")).unwrap();
         let config_path = dir.path().join("runtime.yaml");
         let config = fs::read_to_string(&config_path).unwrap().replace(
             "    disposable: true",
@@ -1363,5 +1363,145 @@ fn runtime_status_projects_non_released_jobs_and_preserves_jobs_list() {
     h.call(
         "runtime.release",
         json!({"runtime_id": active["runtime_id"]}),
+    );
+}
+
+#[test]
+fn group_isolation_threshold_across_groups_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let port_heavy = free_port();
+    let port_light = free_port();
+    let bin = env!("CARGO_BIN_EXE_runtime-gatekeeper");
+    let yaml = format!(
+        "port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nblock_on_memory_pressure: false\ngroup_isolation_rules:\n  - when_group: heavy-grp\n    min_memory_bytes: 134217728\n    blocks_groups: [light-grp]\nservices:\n  heavy:\n    mode: managed\n    command: ['{bin}', fixture, '{port_heavy}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_heavy}']\n    port: {port_heavy}\n    memory_bytes: 16777216\n    exclusive_group: heavy-grp\n    disposable: true\n    allowed_actions: [start, stop]\n  light:\n    mode: managed\n    command: ['{bin}', fixture, '{port_light}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_light}']\n    port: {port_light}\n    memory_bytes: 16777216\n    exclusive_group: light-grp\n    disposable: true\n    allowed_actions: [start, stop]\n"
+    );
+    fs::write(dir.path().join("runtime.yaml"), yaml).unwrap();
+    let child = Command::new(bin)
+        .arg("serve")
+        .arg(dir.path().join("runtime.yaml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let token = loop {
+        if let Ok(t) = fs::read_to_string(dir.path().join("state/token"))
+            && !t.is_empty()
+        {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "daemon start timed out");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut h = Harness {
+        child,
+        dir,
+        port,
+        token,
+        service_port: port_heavy,
+    };
+
+    // Below threshold (16 MiB + 64 MiB = 80 MiB < 128 MiB): coexist.
+    let h_small = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-h-small","agent":"test","requires":["heavy"],"memory_bytes":67108864}),
+    );
+    assert_eq!(h_small["status"], "READY");
+    let l_small = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-l-small","agent":"test","requires":["light"],"memory_bytes":1048576}),
+    );
+    assert_eq!(l_small["status"], "READY");
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": h_small["runtime_id"]}),
+    );
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": l_small["runtime_id"]}),
+    );
+    h.call("runtime.cleanup", json!({}));
+
+    // Forward block at exact threshold (16 MiB + 112 MiB == 128 MiB); light stays stopped.
+    let h_big = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-h-big","agent":"test","requires":["heavy"],"memory_bytes":117440512}),
+    );
+    assert_eq!(h_big["status"], "READY");
+    let l_blocked = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-l-wait","agent":"test","requires":["light"],"memory_bytes":1048576}),
+    );
+    assert_eq!(l_blocked["status"], "BLOCKED_RESOURCE");
+    assert_eq!(l_blocked["resource"], "group_isolation");
+    assert_eq!(l_blocked["transient"], true);
+    assert_eq!(l_blocked["retry_after_secs"], 30);
+    assert_eq!(
+        l_blocked["protected"][0]["direction"],
+        "active_heavy_blocks_request"
+    );
+    assert!(TcpListener::bind(("127.0.0.1", port_light)).is_ok());
+
+    // Release heavy -> stop idle heavy so restart only leaves light INTERRUPTED -> retry exact same job_id -> READY.
+    h.call("runtime.release", json!({"runtime_id": h_big["runtime_id"]}));
+    h.call("runtime.cleanup", json!({}));
+    let l_ready = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-l-wait","agent":"test","requires":["light"],"memory_bytes":1048576}),
+    );
+    assert_eq!(l_ready["status"], "READY");
+
+    // Reverse block: incoming heavy blocked by active light.
+    let h_rev = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-h-rev","agent":"test","requires":["heavy"],"memory_bytes":117440512}),
+    );
+    assert_eq!(h_rev["status"], "BLOCKED_RESOURCE");
+    assert_eq!(h_rev["resource"], "group_isolation");
+    assert_eq!(h_rev["transient"], true);
+    assert_eq!(h_rev["retry_after_secs"], 30);
+    assert_eq!(
+        h_rev["protected"][0]["direction"],
+        "request_heavy_blocked_by_active"
+    );
+
+    // Restart daemon so active light becomes INTERRUPTED -> transient: false, no retry_after_secs.
+    // The `fixture` subcommand runs a 500ms parent-death watchdog, so orphaned children exit after kill.
+    h.child.kill().unwrap();
+    h.child.wait().unwrap();
+    h.child = Command::new(bin)
+        .arg("serve")
+        .arg(h.dir.path().join("runtime.yaml"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let restart_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let next_token = fs::read_to_string(h.dir.path().join("state/token")).unwrap_or_default();
+        if !next_token.is_empty() && next_token != h.token {
+            h.token = next_token;
+            break;
+        }
+        assert!(
+            Instant::now() < restart_deadline,
+            "daemon restart timed out"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let after_restart = h.call(
+        "runtime.request",
+        json!({"job_id":"iso-h-after-restart","agent":"test","requires":["heavy"],"memory_bytes":117440512}),
+    );
+    assert_eq!(after_restart["status"], "BLOCKED_RESOURCE");
+    assert_eq!(after_restart["resource"], "group_isolation");
+    assert_eq!(after_restart["transient"], false);
+    assert!(after_restart.get("retry_after_secs").is_none());
+
+    h.call(
+        "runtime.release",
+        json!({"runtime_id": l_ready["runtime_id"]}),
     );
 }

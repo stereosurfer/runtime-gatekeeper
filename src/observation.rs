@@ -13,35 +13,6 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn pressure_label(raw: u32) -> Option<&'static str> {
-    match raw {
-        1 => Some("normal"),
-        2 => Some("warning"),
-        4 => Some("critical"),
-        _ => None,
-    }
-}
-pub fn system_pressure() -> Option<&'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut raw = 0u32;
-        let mut len = std::mem::size_of_val(&raw);
-        // Fixed-size output; null newp requests a read only.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                c"kern.memorystatus_vm_pressure_level".as_ptr(),
-                (&mut raw as *mut u32).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && len == std::mem::size_of_val(&raw) {
-            return pressure_label(raw);
-        }
-    }
-    None
-}
 fn metric(
     value: Value,
     source: &str,
@@ -201,18 +172,5 @@ mod tests {
         s["services"][0]["processes"][0]["ram_bytes"] = json!(0);
         let r = report(&s, None, None).unwrap();
         assert!(r["services"][0]["attributed_memory"]["value"].is_null());
-    }
-    #[test]
-    fn pressure_unknown_codes_are_not_normal() {
-        assert_eq!(
-            [1, 2, 4, 0, 8].map(pressure_label),
-            [
-                Some("normal"),
-                Some("warning"),
-                Some("critical"),
-                None,
-                None
-            ]
-        );
     }
 }
