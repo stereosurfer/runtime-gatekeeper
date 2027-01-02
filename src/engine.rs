@@ -291,7 +291,7 @@ impl Engine {
         let system_unaccounted = self.system.used_memory().saturating_sub(process_total);
         let (admission_available, available_basis) =
             admission_available_memory(self.system.available_memory(), self.system.free_memory());
-        json!({"name":"Runtime Gatekeeper","storage_failed":self.storage_failed.get(),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"memory":{"pressure":crate::observation::system_pressure(),"host_available":self.system.available_memory(),"total":self.system.total_memory(),"used":self.system.used_memory(),"available":admission_available,"sysinfo_available":self.system.available_memory(),"free_memory":self.system.free_memory(),"available_basis":available_basis,"swap_used":self.system.used_swap(),"swap_total":self.system.total_swap(),"safety_margin":self.config.safety_margin_bytes,"process_total":process_total,"unknown_process_ram":unknown_process_ram,"system_unaccounted":system_unaccounted,"process_basis":process_memory_basis()},"cpu_percent":self.system.global_cpu_usage(),"services":self.views(&ps),"jobs":self.state.jobs.values().collect::<Vec<_>>(),"unknown":unknown_processes})
+        json!({"name":"Runtime Gatekeeper","storage_failed":self.storage_failed.get(),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"memory":{"pressure":crate::platform::system_pressure(),"host_available":self.system.available_memory(),"total":self.system.total_memory(),"used":self.system.used_memory(),"available":admission_available,"sysinfo_available":self.system.available_memory(),"free_memory":self.system.free_memory(),"available_basis":available_basis,"swap_used":self.system.used_swap(),"swap_total":self.system.total_swap(),"safety_margin":self.config.safety_margin_bytes,"process_total":process_total,"unknown_process_ram":unknown_process_ram,"system_unaccounted":system_unaccounted,"process_basis":process_memory_basis()},"cpu_percent":self.system.global_cpu_usage(),"services":self.views(&ps),"jobs":self.state.jobs.values().collect::<Vec<_>>(),"unknown":unknown_processes})
     }
     fn action_allowed(&self, id: &str, action: &str) -> Result<Service> {
         let s = self.config.services.get(id).context("unknown service")?;
@@ -467,9 +467,17 @@ impl Engine {
         if let Some(p) = self.pressure_override {
             return p;
         }
-        crate::observation::system_pressure()
+        crate::platform::system_pressure()
     }
     fn gate(&self, required: u64, views: &[Value]) -> Value {
+        self.gate_with_pressure_policy(required, views, true)
+    }
+    fn gate_with_pressure_policy(
+        &self,
+        required: u64,
+        views: &[Value],
+        check_pressure: bool,
+    ) -> Value {
         // Outstanding estimates conservatively cover not-yet-materialized job memory.
         let outstanding = self
             .state
@@ -532,7 +540,8 @@ impl Engine {
             if transient {
                 out["retry_after_secs"] = json!(30);
             }
-        } else if self.config.block_on_memory_pressure
+        } else if check_pressure
+            && self.config.block_on_memory_pressure
             && matches!(pressure, Some("warning" | "critical"))
         {
             out["status"] = json!("BLOCKED_RESOURCE");
@@ -549,7 +558,7 @@ impl Engine {
         declared_bytes: u64,
         views: &[Value],
     ) -> u64 {
-        let service_bytes = service_ids
+        let (est_sum, obs_sum) = service_ids
             .iter()
             .filter(|id| {
                 self.config
@@ -558,7 +567,7 @@ impl Engine {
                     .and_then(|s| s.exclusive_group.as_deref())
                     == Some(group)
             })
-            .fold(0u64, |acc, id| {
+            .fold((0u64, 0u64), |(est_acc, obs_acc), id| {
                 let est = self
                     .config
                     .services
@@ -570,9 +579,9 @@ impl Engine {
                     .find(|v| v["id"] == *id)
                     .and_then(|v| v["ram_bytes"].as_u64())
                     .unwrap_or(0);
-                acc.saturating_add(est.max(obs))
+                (est_acc.saturating_add(est), obs_acc.saturating_add(obs))
             });
-        declared_bytes.saturating_add(service_bytes)
+        obs_sum.max(est_sum.saturating_add(declared_bytes))
     }
     fn group_isolation_conflicts(
         &self,
@@ -757,6 +766,9 @@ impl Engine {
         let isolation_conflicts =
             self.group_isolation_conflicts(&r.requires, r.memory_bytes.unwrap_or(0), &views);
         let mut result = self.gate(required, &views);
+        let hard_memory_block = result["status"] == "BLOCKED_RESOURCE"
+            && result["resource"] == "memory"
+            && result["transient"] == false;
         result["memory_assurance"] = json!(if r.memory_bytes.unwrap_or(0) > 0 {
             "estimated"
         } else {
@@ -770,7 +782,7 @@ impl Engine {
             if transient {
                 result["retry_after_secs"] = json!(30);
             }
-        } else if !isolation_conflicts.is_empty() {
+        } else if !isolation_conflicts.is_empty() && !hard_memory_block {
             let transient = isolation_conflicts.iter().all(|c| c["status"] == "READY");
             result = json!({
                 "status": "BLOCKED_RESOURCE",
@@ -910,7 +922,7 @@ impl Engine {
                     } else {
                         estimate
                     };
-                    let gate = self.gate(required, &views);
+                    let gate = self.gate_with_pressure_policy(required, &views, action != "restart");
                     if gate["status"] != "READY" {
                         return Ok(gate);
                     }
@@ -955,7 +967,9 @@ mod tests {
             "port: 1\nstate_dir: {}\nsafety_margin_bytes: 0\nservices:\n{services}",
             dir.join("state").display()
         );
-        Engine::new(serde_saphyr::from_str(&yaml).unwrap()).unwrap()
+        let mut e = Engine::new(serde_saphyr::from_str(&yaml).unwrap()).unwrap();
+        e.pressure_override = Some(Some("normal"));
+        e
     }
 
     /// What `ps` reports as STAT Z: our child exited but the engine never
@@ -1090,7 +1104,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut e = engine(
             dir.path(),
-            "  svc:\n    mode: managed\n    command: [/bin/sleep, '60']\n    memory_bytes: 1048576\n    allowed_actions: [start, stop]\n",
+            "  svc:\n    mode: managed\n    command: [/bin/sleep, '60']\n    memory_bytes: 1048576\n    allowed_actions: [start, stop, restart]\n",
         );
 
         let blocked = e
@@ -1195,7 +1209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut e = engine(
             dir.path(),
-            "  svc:\n    mode: managed\n    command: [/bin/sleep, '60']\n    memory_bytes: 1048576\n    allowed_actions: [start, stop]\n",
+            "  svc:\n    mode: managed\n    command: [/bin/sleep, '60']\n    memory_bytes: 1048576\n    allowed_actions: [start, stop, restart]\n",
         );
 
         for level in ["warning", "critical"] {
@@ -1247,6 +1261,13 @@ mod tests {
         assert_eq!(ready["status"], "READY");
         e.call("runtime.release", json!({"runtime_id": ready["runtime_id"]}))
             .unwrap();
+
+        // services.restart skips memory_pressure so operators can recycle leaking services.
+        e.pressure_override = Some(Some("warning"));
+        let restarted = e
+            .call("services.restart", json!({"service_id":"svc"}))
+            .unwrap();
+        assert_eq!(restarted["status"], "OK");
         e.stop_owned("svc").unwrap();
 
         // Unavailable pressure (None) does not block admission.
@@ -1353,6 +1374,18 @@ mod tests {
         );
         assert!(!e.owned.contains_key("light"));
 
+        // Hard non-transient memory shortfall must not be masked by group_isolation.
+        let l_huge = e
+            .call(
+                "runtime.request",
+                json!({"job_id":"iso-l-huge","agent":"test","requires":["light"],"memory_bytes":u64::MAX - 16777216}),
+            )
+            .unwrap();
+        assert_eq!(l_huge["status"], "BLOCKED_RESOURCE");
+        assert_eq!(l_huge["resource"], "memory");
+        assert_eq!(l_huge["transient"], false);
+        assert!(l_huge.get("retry_after_secs").is_none());
+
         // Release heavy holder -> retrying exact same job_id acquires READY.
         e.call("runtime.release", json!({"runtime_id": h_big["runtime_id"]}))
             .unwrap();
@@ -1418,6 +1451,25 @@ mod tests {
         e.call(
             "runtime.release",
             json!({"runtime_id": h_unmeasured["runtime_id"]}),
+        )
+        .unwrap();
+
+        // No double-counting: declared 64 MiB + est 16 MiB = 80 MiB, observed 80 MiB < 128 MiB threshold.
+        let h_nodbl = e
+            .call(
+                "runtime.request",
+                json!({"job_id":"iso-h-nodbl","agent":"test","requires":["heavy"],"memory_bytes":67108864}),
+            )
+            .unwrap();
+        assert_eq!(h_nodbl["status"], "READY");
+        let obs_80 = vec![json!({"id": "heavy", "ram_bytes": 83886080u64})];
+        assert!(
+            e.group_isolation_conflicts(&["light".to_string()], 0, &obs_80)
+                .is_empty()
+        );
+        e.call(
+            "runtime.release",
+            json!({"runtime_id": h_nodbl["runtime_id"]}),
         )
         .unwrap();
         e.stop_owned("heavy").unwrap();

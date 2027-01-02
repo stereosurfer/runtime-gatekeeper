@@ -48,7 +48,7 @@ snapshot.read_only=true;await vm.runInContext('refresh()',context);
 assert.equal(nodes.get('cleanup').disabled,true,'observer cannot invoke controls');
 const observed=calls;await vm.runInContext("action('runtime.cleanup',{})",context);assert.equal(calls,observed);
 snapshot.read_only=false;await vm.runInContext('refresh()',context);
-for(const [resource,pressure,expected] of [['memory_pressure','warning','系統記憶體壓力過高（warning）'],['group_isolation',undefined,'跨組重載隔離生效']]){
+for(const [resource,pressure,expected] of [['memory_pressure','warning','系統記憶體壓力過高（warning）'],['group_isolation',undefined,'跨組重載隔離生效'],['custom_gate',undefined,'custom_gate']]){
  toolResult={status:'BLOCKED_RESOURCE',resource,...(pressure?{pressure}:{})};
  await vm.runInContext("action('services.start',{service_id:'demo'})",context);
  assert.ok(nodes.get('notice').textContent.includes(expected),resource+' notice mismatch');
@@ -59,4 +59,4 @@ for(const [resource,pressure,expected] of [['memory_pressure','warning','系統�
  assert.ok(rendered.includes(expected),resource+' job card mismatch');
  assert.ok(!rendered.includes('undefined'),resource+' job card had undefined');
 }
-console.log('PASS: observer read-only controls, pending/duplicate, cleanup failure, offline, expired token, storage fault, reconnect UI behavior');
+console.log('PASS: observer read-only controls, pending/duplicate, cleanup failure, offline, expired token, storage fault, reconnect, memory_pressure, group_isolation, and unknown resource UI behavior');

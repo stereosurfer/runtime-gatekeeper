@@ -183,6 +183,7 @@ impl Config {
             .values()
             .filter_map(|s| s.exclusive_group.as_deref())
             .collect();
+        let mut seen_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         for rule in &self.group_isolation_rules {
             ensure!(
                 valid_group_name(&rule.when_group)
@@ -200,7 +201,6 @@ impl Config {
                 "blocks_groups cannot be empty for group {}",
                 rule.when_group
             );
-            let mut seen = BTreeSet::new();
             for target in &rule.blocks_groups {
                 ensure!(
                     valid_group_name(target)
@@ -210,8 +210,8 @@ impl Config {
                     rule.when_group
                 );
                 ensure!(
-                    seen.insert(target.as_str()),
-                    "duplicate target group {target} in group_isolation_rules for {}",
+                    seen_pairs.insert((rule.when_group.as_str(), target.as_str())),
+                    "duplicate group_isolation_rules pair ({}, {target})",
                     rule.when_group
                 );
             }
@@ -384,8 +384,12 @@ mod tests {
             "group_isolation_rules:\n  - when_group: missing\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n",
             // undefined target group
             "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [missing]\n",
-            // duplicate target group
+            // valid-syntax but undefined when_group
+            "group_isolation_rules:\n  - when_group: other-group\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n",
+            // duplicate target group within one rule
             "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light, grp-light]\n",
+            // duplicate (when_group, target) pair across multiple rules
+            "group_isolation_rules:\n  - when_group: grp-heavy\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n  - when_group: grp-heavy\n    min_memory_bytes: 2048\n    blocks_groups: [grp-light]\n",
             // invalid group name chars
             "group_isolation_rules:\n  - when_group: 'bad/group'\n    min_memory_bytes: 1024\n    blocks_groups: [grp-light]\n",
         ];

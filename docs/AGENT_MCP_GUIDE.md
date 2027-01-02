@@ -119,7 +119,7 @@ Hermes 的 MCP 設定只會讓 Hermes 看見這些工具；每個 MCP 客戶端�
 
 可將 bytes 換算成易讀單位，但同時保留原始數值與 service ID。不要只說「記憶體不夠」，也不要推測某個服務可以犧牲。資源狀態變更由使用者在 Dashboard 或自行管理後，Agent 才以同一 `job_id`、同一 arguments 重試。
 
-若 `resource` 是 `exclusive_group`，回報 `protected` 中的工作與同組名稱；這表示另一筆重型工作持有租約，不表示記憶體數值不足。若 `resource` 是 `group_isolation`，表示跨組重載隔離規則生效（`protected` 含 `direction`、`effective_memory_bytes` 與 `min_memory_bytes`）；若 `resource` 是 `memory_pressure`，表示系統記憶體壓力達 `warning` 或 `critical`（見 `pressure`）。兩者若帶 `transient: true`，依 `retry_after_secs`（至少 30 秒）低頻重試相同 `job_id` 與參數；若為 `transient: false`（如 `INTERRUPTED` 舊租約）則回報管理員處理。若為 `unknown_service_startup_memory`，回報尚未量測的 managed 服務 ID，待管理員補入經量測的啟動估計。這些回覆沒有 `shortfall` 數值，不要編造。
+若 `resource` 是 `exclusive_group`，回報 `protected` 中的工作與同組名稱；這表示另一筆重型工作持有租約，不表示記憶體數值不足。若 `resource` 是 `group_isolation`，表示跨組重載隔離規則生效（`protected` 含 `direction`、`effective_memory_bytes` 與 `min_memory_bytes`）；若 `resource` 是 `memory_pressure`，表示系統記憶體壓力達 `warning` 或 `critical`（見 `pressure`）。兩者若帶 `transient: true`，依 `retry_after_secs`（至少 30 秒）低頻重試相同 `job_id` 與參數；若為 `transient: false`（如 `INTERRUPTED` 舊租約）則回報管理員處理。若為 `unknown_service_startup_memory`，回報尚未量測的 managed 服務 ID，待管理員補入經量測的啟動估計。`exclusive_group`、`group_isolation` 與 `unknown_service_startup_memory` 不含 `shortfall`，`memory_pressure` 則由 `gate()` 回傳 `shortfall: 0`；這四種情況均不可回報為數值型記憶體不足，也不可編造缺額。
 
 ### `BLOCKED_SERVICE`
 

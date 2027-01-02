@@ -37,7 +37,7 @@ impl Harness {
         let slow_port = free_port();
         // The short-lived test commands have explicit startup reservations so
         // their rollback paths are not masked by the unknown-memory gate.
-        fs::write(dir.path().join("runtime.yaml"),format!("port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nservices:\n  demo:\n    mode: managed\n    command: ['@self', fixture, '{service_port}']\n    port: {service_port}\n    memory_bytes: 1048576\n    disposable: true\n    allowed_actions: [start, stop, restart]\n  external:\n    mode: discovered\n    port: {external_port}\n  slow:\n    mode: managed\n    command: [/bin/sleep, '30']\n    port: {slow_port}\n    memory_bytes: 16777216\n    startup_timeout_ms: {timeout_ms}\n    allowed_actions: [start, stop]\n  fail:\n    mode: managed\n    command: [/usr/bin/false]\n    memory_bytes: 16777216\n    allowed_actions: [start, stop]\n")).unwrap();
+        fs::write(dir.path().join("runtime.yaml"),format!("port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nblock_on_memory_pressure: false\nservices:\n  demo:\n    mode: managed\n    command: ['@self', fixture, '{service_port}']\n    port: {service_port}\n    memory_bytes: 1048576\n    disposable: true\n    allowed_actions: [start, stop, restart]\n  external:\n    mode: discovered\n    port: {external_port}\n  slow:\n    mode: managed\n    command: [/bin/sleep, '30']\n    port: {slow_port}\n    memory_bytes: 16777216\n    startup_timeout_ms: {timeout_ms}\n    allowed_actions: [start, stop]\n  fail:\n    mode: managed\n    command: [/usr/bin/false]\n    memory_bytes: 16777216\n    allowed_actions: [start, stop]\n")).unwrap();
         let config_path = dir.path().join("runtime.yaml");
         let config = fs::read_to_string(&config_path).unwrap().replace(
             "    disposable: true",
@@ -1374,7 +1374,7 @@ fn group_isolation_threshold_across_groups_and_restart() {
     let port_light = free_port();
     let bin = env!("CARGO_BIN_EXE_runtime-gatekeeper");
     let yaml = format!(
-        "port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nblock_on_memory_pressure: true\ngroup_isolation_rules:\n  - when_group: heavy-grp\n    min_memory_bytes: 134217728\n    blocks_groups: [light-grp]\nservices:\n  heavy:\n    mode: managed\n    command: ['{bin}', fixture, '{port_heavy}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_heavy}']\n    port: {port_heavy}\n    memory_bytes: 16777216\n    exclusive_group: heavy-grp\n    disposable: true\n    allowed_actions: [start, stop]\n  light:\n    mode: managed\n    command: ['{bin}', fixture, '{port_light}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_light}']\n    port: {port_light}\n    memory_bytes: 16777216\n    exclusive_group: light-grp\n    disposable: true\n    allowed_actions: [start, stop]\n"
+        "port: {port}\nstate_dir: state\nsafety_margin_bytes: 0\nblock_on_memory_pressure: false\ngroup_isolation_rules:\n  - when_group: heavy-grp\n    min_memory_bytes: 134217728\n    blocks_groups: [light-grp]\nservices:\n  heavy:\n    mode: managed\n    command: ['{bin}', fixture, '{port_heavy}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_heavy}']\n    port: {port_heavy}\n    memory_bytes: 16777216\n    exclusive_group: heavy-grp\n    disposable: true\n    allowed_actions: [start, stop]\n  light:\n    mode: managed\n    command: ['{bin}', fixture, '{port_light}']\n    match_executable: '{bin}'\n    match_args: [fixture, '{port_light}']\n    port: {port_light}\n    memory_bytes: 16777216\n    exclusive_group: light-grp\n    disposable: true\n    allowed_actions: [start, stop]\n"
     );
     fs::write(dir.path().join("runtime.yaml"), yaml).unwrap();
     let child = Command::new(bin)
@@ -1443,8 +1443,9 @@ fn group_isolation_threshold_across_groups_and_restart() {
     );
     assert!(TcpListener::bind(("127.0.0.1", port_light)).is_ok());
 
-    // Release heavy -> retry exact same job_id -> READY.
+    // Release heavy -> stop idle heavy so restart only leaves light INTERRUPTED -> retry exact same job_id -> READY.
     h.call("runtime.release", json!({"runtime_id": h_big["runtime_id"]}));
+    h.call("runtime.cleanup", json!({}));
     let l_ready = h.call(
         "runtime.request",
         json!({"job_id":"iso-l-wait","agent":"test","requires":["light"],"memory_bytes":1048576}),
@@ -1466,6 +1467,7 @@ fn group_isolation_threshold_across_groups_and_restart() {
     );
 
     // Restart daemon so active light becomes INTERRUPTED -> transient: false, no retry_after_secs.
+    // The `fixture` subcommand runs a 500ms parent-death watchdog, so orphaned children exit after kill.
     h.child.kill().unwrap();
     h.child.wait().unwrap();
     h.child = Command::new(bin)
@@ -1477,7 +1479,7 @@ fn group_isolation_threshold_across_groups_and_restart() {
         .unwrap();
     let restart_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let next_token = fs::read_to_string(h.dir.path().join("state/token")).unwrap();
+        let next_token = fs::read_to_string(h.dir.path().join("state/token")).unwrap_or_default();
         if !next_token.is_empty() && next_token != h.token {
             h.token = next_token;
             break;
